@@ -19,6 +19,8 @@ adb install -t -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb shell am instrument -w io.github.santtua.stillreader.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
+EpubReaderTest generates synthetic EPUB files on the device. It covers reflowable text, sections, contents, inline images, saved text size, DRM detection, and entity rejection.
+
 To verify reading state after process termination, run both stages on a test emulator. The first stage imports a synthetic copy. The second stage opens it after force-stop and removes the test book.
 
 ```sh

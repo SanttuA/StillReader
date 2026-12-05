@@ -15,7 +15,8 @@ internal fun showReadingSettings(
     activity: Activity,
     current: ReadingComfort,
     onApply: (ReadingComfort) -> Unit,
-    onFullscreen: (() -> Unit)? = null
+    onFullscreen: (() -> Unit)? = null,
+    pageOptions: Boolean = true
 ) {
     val dialogTheme = when (current.theme.resolve(activity.resources.configuration)) {
         ReadingTheme.DARK, ReadingTheme.HIGH_CONTRAST -> android.R.style.Theme_Material_Dialog_Alert
@@ -54,18 +55,19 @@ internal fun showReadingSettings(
 
     val themes = ReadingTheme.entries
     val theme = selector(R.string.reading_theme, themes.map { it.label }, current.theme.ordinal)
-    val recolor = toggle(R.string.recolor_pdf, current.recolor)
-    val fit = toggle(R.string.fit_page, current.fitPage)
+    // EPUB text follows the theme directly, so the PDF page options keep their saved values.
+    val recolor = if (pageOptions) toggle(R.string.recolor_pdf, current.recolor) else null
+    val fit = if (pageOptions) toggle(R.string.fit_page, current.fitPage) else null
     val awake = toggle(R.string.keep_screen_awake, current.keepAwake)
     val amounts = listOf(0, 5, 10)
-    val crop = selector(R.string.crop_margins,
+    val crop = if (pageOptions) selector(R.string.crop_margins,
         listOf(R.string.crop_off, R.string.crop_five, R.string.crop_ten),
         amounts.indexOf(current.crop).coerceAtLeast(0)
-    )
+    ) else null
 
     fun save() = onApply(ReadingComfort(
-        themes[theme.selectedItemPosition], recolor.isChecked, fit.isChecked,
-        awake.isChecked, amounts[crop.selectedItemPosition]
+        themes[theme.selectedItemPosition], recolor?.isChecked ?: current.recolor, fit?.isChecked ?: current.fitPage,
+        awake.isChecked, crop?.let { amounts[it.selectedItemPosition] } ?: current.crop
     ))
 
     builder

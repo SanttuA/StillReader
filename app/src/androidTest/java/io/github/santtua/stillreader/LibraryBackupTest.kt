@@ -19,6 +19,20 @@ class LibraryBackupTest {
         ReadingPosition(5, 4, 0.45f, 3f, 0.75f),
         ReadingComfort(ReadingTheme.HIGH_CONTRAST, recolor = true, keepAwake = true, crop = 10)
     )
+    private val epubFixture = BackupBook(
+        UUID.randomUUID().toString().replace("-", ""), "Portable fixture.epub", 4, 4000,
+        ReadingPosition(2, 140, 0.3f, 1.5f, 0.5f), ReadingComfort(ReadingTheme.SEPIA), DocumentFormat.EPUB
+    )
+
+    @Test
+    fun preservesEpubPositionsAndReadsVersionOneBackups() {
+        val decoded = LibraryBackup.decode(LibraryBackup.encode(listOf(fixture, epubFixture)).inputStream())
+        assertEquals(listOf(fixture, epubFixture), decoded)
+        val legacy = LibraryBackup.encode(listOf(fixture)).toString(Charsets.UTF_8)
+            .replace("\"version\": 2", "\"version\": 1")
+            .replace("\"format\": \"PDF\",", "")
+        assertEquals(listOf(fixture), LibraryBackup.decode(legacy.byteInputStream()))
+    }
 
     @Test
     fun preservesMetadataAndRestoresWithoutFileAccess() {
@@ -44,10 +58,16 @@ class LibraryBackupTest {
     @Test
     fun rejectsInvalidStructureValuesAndOversizedInput() {
         val valid = LibraryBackup.encode(listOf(fixture)).toString(Charsets.UTF_8)
+        val epub = LibraryBackup.encode(listOf(epubFixture)).toString(Charsets.UTF_8)
         val invalid = listOf(
-            valid.replace("\"version\": 1", "\"version\": 2"),
-            valid.replace("\"version\": 1", "\"version\": 1, \"version\": 1"),
-            valid.replace("\"version\": 1", "\"version\": \"1\""),
+            valid.replace("\"version\": 2", "\"version\": 3"),
+            valid.replace("\"version\": 2", "\"version\": 2, \"version\": 2"),
+            valid.replace("\"version\": 2", "\"version\": \"2\""),
+            valid.replace("\"version\": 2", "\"version\": 1"),
+            valid.replace("\"format\": \"PDF\",", ""),
+            valid.replace("\"format\": \"PDF\"", "\"format\": \"DJVU\""),
+            epub.replace("\"format\": \"EPUB\"", "\"format\": \"PDF\""),
+            epub.replace("\"pageCount\": 4", "\"pageCount\": 2"),
             valid.replace("\"pageCount\": 12", "\"pageCount\": 4"),
             valid.replace("\"pageCount\": 12", "\"pageCount\": []"),
             valid.replace("3.0", "1e300"),

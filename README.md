@@ -1,10 +1,12 @@
 # StillReader
 
-StillReader is a lightweight, privacy-first Android PDF reader in development for offline use, accessibility, and long-term independence from external services. The app uses no accounts, tracking, advertisements, or internet permission.
+StillReader is a lightweight, privacy-first Android PDF and EPUB reader in development for offline use, accessibility, and long-term independence from external services. The app uses no accounts, tracking, advertisements, or internet permission.
 
 ## Status
 
 StillReader opens device-local PDFs on Android 15 (API 35) and later. Use the system file picker or open a PDF from a compatible file manager. The reader scrolls vertically and provides page navigation, page jumps, pinch and double-tap zoom, and zoom buttons. Files are opened read-only and rendered in an isolated Android process.
+
+StillReader also opens unprotected EPUB books as reflowable text, one section at a time. The EPUB reader provides previous and next section buttons, a contents list from the book's navigation, text size buttons, reading themes, and saved section, scroll position, and text size. It shows headings, paragraphs, quotes, lists, bold, italic, monospace text, and raster images. It ignores publisher CSS, fonts, scripts, links, and remote resources, and it cannot open DRM-protected books. EPUB search and fixed-layout books are not supported yet.
 
 The local library shows covers when available, supports title search and recent or alphabetical sorting, and can switch between list and grid views. It remembers each book’s page, scroll position, and zoom. Open a PDF to keep a read-only link when the provider supports it, or choose **Import a copy** to keep a private local copy.
 

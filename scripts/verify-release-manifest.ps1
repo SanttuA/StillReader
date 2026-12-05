@@ -5,13 +5,21 @@ $root = Split-Path -Parent $PSScriptRoot
 $androidNamespace = 'http://schemas.android.com/apk/res/android'
 $package = 'io.github.santtua.stillreader'
 $launcher = "$package.MainActivity"
-$renderer = "$package.PdfRenderService"
+$renderers = @("$package.PdfRenderService", "$package.EpubRenderService")
+$documentTypes = @('application/pdf', 'application/epub+zip')
 if (-not $Apk) {
     $Apk = "$root/app/build/outputs/apk/release/app-release-unsigned.apk"
 }
 
 function Get-AndroidAttribute($Node, [string]$Name) {
     return $Node.GetAttribute($Name, $androidNamespace)
+}
+
+function Assert-SameSet([string[]]$Actual, [string[]]$Expected, [string]$Message) {
+    if ($Actual.Count -ne $Expected.Count -or
+        @(Compare-Object -CaseSensitive ($Actual | Sort-Object) ($Expected | Sort-Object)).Count -ne 0) {
+        throw $Message
+    }
 }
 
 function Assert-LaunchFilters($Activity) {
@@ -34,11 +42,13 @@ function Assert-LaunchFilters($Activity) {
                 throw 'The launcher filter has unexpected data.'
             }
         } elseif ($action -ceq 'android.intent.action.VIEW') {
-            if ($category -cne 'android.intent.category.DEFAULT' -or $data.Count -ne 1 -or
-                (Get-AndroidAttribute $data[0] 'scheme') -cne 'content' -or
-                (Get-AndroidAttribute $data[0] 'mimeType') -cne 'application/pdf') {
-                throw 'The external PDF filter is broader than the approved content URI filter.'
+            if ($category -cne 'android.intent.category.DEFAULT' -or
+                @($data | Where-Object { (Get-AndroidAttribute $_ 'scheme') -cne 'content' }).Count -ne 0 -or
+                @($data | Where-Object { $_.Attributes.Count -ne 2 }).Count -ne 0) {
+                throw 'The external document filter is broader than the approved content URI filter.'
             }
+            Assert-SameSet @($data | ForEach-Object { Get-AndroidAttribute $_ 'mimeType' }) $documentTypes `
+                'The external document filter accepts unexpected MIME types.'
         } else {
             throw 'Found an unexpected launcher action.'
         }
@@ -64,15 +74,20 @@ foreach ($path in $mergedManifests) {
     }
     $components = @($application.SelectNodes('activity|activity-alias|service|receiver|provider'))
     $activity = @($components | Where-Object { $_.LocalName -ceq 'activity' })
-    $service = @($components | Where-Object { $_.LocalName -ceq 'service' })
-    if ($components.Count -ne 2 -or $activity.Count -ne 1 -or $service.Count -ne 1 -or
+    $services = @($components | Where-Object { $_.LocalName -ceq 'service' })
+    if ($components.Count -ne 3 -or $activity.Count -ne 1 -or $services.Count -ne 2 -or
         (Get-AndroidAttribute $activity[0] 'name') -cne $launcher -or
-        (Get-AndroidAttribute $activity[0] 'exported') -cne 'true' -or
-        (Get-AndroidAttribute $service[0] 'name') -cne $renderer -or
-        (Get-AndroidAttribute $service[0] 'exported') -cne 'false' -or
-        (Get-AndroidAttribute $service[0] 'isolatedProcess') -cne 'true' -or
-        $service[0].SelectNodes('intent-filter').Count -ne 0) {
-        throw 'The merged release manifest has an unexpected launcher or renderer.'
+        (Get-AndroidAttribute $activity[0] 'exported') -cne 'true') {
+        throw 'The merged release manifest has an unexpected launcher or component set.'
+    }
+    Assert-SameSet @($services | ForEach-Object { Get-AndroidAttribute $_ 'name' }) $renderers `
+        'The merged release manifest has unexpected renderer services.'
+    foreach ($service in $services) {
+        if ((Get-AndroidAttribute $service 'exported') -cne 'false' -or
+            (Get-AndroidAttribute $service 'isolatedProcess') -cne 'true' -or
+            $service.SelectNodes('intent-filter').Count -ne 0) {
+            throw 'A merged renderer service is exported, not isolated, or has an intent filter.'
+        }
     }
     Assert-LaunchFilters $activity[0]
 }
@@ -93,19 +108,27 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not decode the packaged Android manifest
 $components = @($tree | Where-Object { $_ -match '^\s*E: (activity|activity-alias|service|receiver|provider)\s' })
 $xmlTree = $tree -join "`n"
 $activity = [regex]::Match($xmlTree, '(?m)^ {6}E: activity [^\n]*\n(?: {8,}[^\n]*\n?)*').Value
-$service = [regex]::Match($xmlTree, '(?m)^ {6}E: service [^\n]*\n(?: {8,}[^\n]*\n?)*').Value
-if ($components.Count -ne 2 -or
+$services = @([regex]::Matches($xmlTree, '(?m)^ {6}E: service [^\n]*\n(?: {8,}[^\n]*\n?)*') | ForEach-Object { $_.Value })
+$mimeTypes = @([regex]::Matches($activity, 'android:mimeType\(0x[0-9a-f]+\)="([^"]*)"') | ForEach-Object { $_.Groups[1].Value })
+if ($components.Count -ne 3 -or $services.Count -ne 2 -or
     $activity -cnotmatch ('android:name\(0x[0-9a-f]+\)="' + [regex]::Escape($launcher) + '"') -or
     $activity -notmatch 'android:exported\(0x[0-9a-f]+\)=\(type 0x12\)0xffffffff' -or
-    $activity -notmatch 'android:mimeType\(0x[0-9a-f]+\)="application/pdf"' -or
     $activity -notmatch 'android:scheme\(0x[0-9a-f]+\)="content"' -or
-    $service -cnotmatch ('android:name\(0x[0-9a-f]+\)="' + [regex]::Escape($renderer) + '"') -or
-    $service -notmatch 'android:exported\(0x[0-9a-f]+\)=\(type 0x12\)0x0\b' -or
-    $service -notmatch 'android:isolatedProcess\(0x[0-9a-f]+\)=\(type 0x12\)0xffffffff' -or
-    $service -match 'E: intent-filter' -or
     -not ($tree -match 'android:allowBackup\(0x[0-9a-f]+\)=\(type 0x12\)0x0\b') -or
     ($tree -match 'android:debuggable\(0x[0-9a-f]+\)=\(type 0x12\)0xffffffff')) {
     throw 'The packaged release manifest differs from the approved launcher or renderer settings.'
 }
+Assert-SameSet $mimeTypes $documentTypes 'The packaged launcher accepts unexpected MIME types.'
+$serviceNames = @()
+foreach ($service in $services) {
+    $name = [regex]::Match($service, 'android:name\(0x[0-9a-f]+\)="([^"]*)"').Groups[1].Value
+    $serviceNames += $name
+    if ($service -notmatch 'android:exported\(0x[0-9a-f]+\)=\(type 0x12\)0x0\b' -or
+        $service -notmatch 'android:isolatedProcess\(0x[0-9a-f]+\)=\(type 0x12\)0xffffffff' -or
+        $service -match 'E: intent-filter') {
+        throw 'A packaged renderer service is exported, not isolated, or has an intent filter.'
+    }
+}
+Assert-SameSet $serviceNames $renderers 'The packaged manifest has unexpected renderer services.'
 
-Write-Output 'The merged release manifest and APK request zero permissions and expose only the launcher. The PDF renderer is private and isolated.'
+Write-Output 'The merged release manifest and APK request zero permissions and expose only the launcher. The PDF and EPUB renderers are private and isolated.'
