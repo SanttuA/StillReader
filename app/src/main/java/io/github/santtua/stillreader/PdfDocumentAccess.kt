@@ -31,7 +31,8 @@ internal class PdfDocumentAccess(
         data class Open(
             val descriptor: ParcelFileDescriptor,
             val displayName: String?,
-            val draft: File?
+            val draft: File?,
+            val format: DocumentFormat
         ) : Result {
             fun discard() {
                 try {
@@ -87,7 +88,7 @@ internal class PdfDocumentAccess(
             if (makeCopy) {
                 val directory = File(app.noBackupFilesDir, "books")
                 if (!directory.isDirectory && !directory.mkdirs()) throw IOException()
-                draft = File.createTempFile("draft-", ".pdf", directory)
+                draft = File.createTempFile("draft-", ".tmp", directory)
                 copySource(draft, directory)
             }
             val file = draft ?: savedCopy
@@ -161,11 +162,16 @@ internal class PdfDocumentAccess(
                 !OsConstants.S_ISREG(stat.st_mode)
             ) return Result.Failure(R.string.error_seekable_pdf)
 
+            // The signature selects which isolated parser receives the descriptor.
+            val header = ByteArray(4)
+            val read = Os.pread(fd.fileDescriptor, header, 0, header.size, 0)
             Os.lseek(fd.fileDescriptor, 0, OsConstants.SEEK_SET)
             signal.throwIfCanceled()
             keep = true
-            return Result.Open(fd, title, draft)
+            return Result.Open(fd, title, draft, DocumentFormat.sniff(header, read))
         } catch (_: ErrnoException) {
+            return Result.Failure(R.string.error_seekable_pdf)
+        } catch (_: java.io.InterruptedIOException) {
             return Result.Failure(R.string.error_seekable_pdf)
         } finally {
             if (!keep) fd.close()

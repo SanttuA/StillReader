@@ -16,13 +16,14 @@ internal data class BackupBook(
     val pageCount: Int,
     val lastOpened: Long,
     val position: ReadingPosition,
-    val comfort: ReadingComfort
+    val comfort: ReadingComfort,
+    val format: DocumentFormat = DocumentFormat.PDF
 )
 
 internal object LibraryBackup {
     const val MIME = "application/json"
     private const val FORMAT = "StillReader"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val MAX_BYTES = 4 * 1024 * 1024
     const val MAX_BOOKS = 5_000
     private val keyPattern = Regex("[a-f0-9]{32}")
@@ -40,6 +41,7 @@ internal object LibraryBackup {
                 json.beginObject()
                 json.name("id").value(book.key)
                 json.name("title").value(book.title)
+                json.name("format").value(book.format.name)
                 json.name("pageCount").value(book.pageCount.toLong())
                 json.name("lastOpened").value(book.lastOpened)
                 val position = book.position
@@ -63,28 +65,32 @@ internal object LibraryBackup {
         val bytes = input.readNBytes(MAX_BYTES + 1)
         require(bytes.size <= MAX_BYTES)
         return JsonReader(InputStreamReader(ByteArrayInputStream(bytes), Charsets.UTF_8.newDecoder())).use { json ->
-            var books: List<BackupBook>? = null
-            json.fields(3) { name ->
+            var version = 0L
+            var books: List<Pair<BackupBook, Boolean>>? = null
+            json.fields(3..3) { name ->
                 when (name) {
                     "format" -> require(json.string() == FORMAT)
-                    "version" -> require(json.integer() == VERSION.toLong())
+                    "version" -> version = json.integer().also { require(it in 1..VERSION.toLong()) }
                     "books" -> books = json.books()
                     else -> throw IllegalArgumentException("Unknown backup field.")
                 }
             }
             require(json.peek() == JsonToken.END_DOCUMENT)
-            requireNotNull(books)
+            // Version 1 books are PDFs without a format field. Version 2 books always name their format.
+            val entries = requireNotNull(books)
+            require(entries.all { (_, named) -> named == (version >= 2) })
+            entries.map { it.first }
         }
     }
 
-    private fun JsonReader.books(): List<BackupBook> {
+    private fun JsonReader.books(): List<Pair<BackupBook, Boolean>> {
         val seen = mutableSetOf<String>()
         beginArray()
         val books = buildList {
             while (hasNext()) {
                 require(size < MAX_BOOKS)
                 val book = readBook()
-                require(seen.add(book.key))
+                require(seen.add(book.first.key))
                 add(book)
             }
         }
@@ -92,17 +98,19 @@ internal object LibraryBackup {
         return books
     }
 
-    private fun JsonReader.readBook(): BackupBook {
+    private fun JsonReader.readBook(): Pair<BackupBook, Boolean> {
         var key = ""
         var title = ""
         var count = 0
         var lastOpened = 0L
         var position = ReadingPosition()
         var comfort = ReadingComfort()
-        fields(6) { name ->
+        var format: DocumentFormat? = null
+        fields(6..7) { name ->
             when (name) {
                 "id" -> key = string().also { require(keyPattern.matches(it)) }
                 "title" -> title = requireNotNull(cleanBookTitle(string()))
+                "format" -> string().let { value -> format = requireNotNull(DocumentFormat.entries.firstOrNull { it.name == value }) }
                 "pageCount" -> count = int(1..PdfRenderProtocol.MAX_PAGES)
                 "lastOpened" -> lastOpened = integer().also { require(it >= 0) }
                 "position" -> position = readPosition()
@@ -110,8 +118,14 @@ internal object LibraryBackup {
                 else -> throw IllegalArgumentException("Unknown book field.")
             }
         }
-        require(position.page < count && position.anchor < count)
-        return BackupBook(key, title, count, lastOpened, position, comfort)
+        val kind = format ?: DocumentFormat.PDF
+        if (kind == DocumentFormat.EPUB) {
+            require(count <= EpubRenderProtocol.MAX_SECTIONS && position.page < count &&
+                position.anchor < EpubRenderProtocol.MAX_BLOCKS && position.zoom <= EpubRenderProtocol.MAX_TEXT_ZOOM)
+        } else {
+            require(position.page < count && position.anchor < count)
+        }
+        return BackupBook(key, title, count, lastOpened, position, comfort, kind) to (format != null)
     }
 
     private fun JsonReader.readPosition(): ReadingPosition {
@@ -134,7 +148,7 @@ internal object LibraryBackup {
         return comfort
     }
 
-    private fun JsonReader.fields(count: Int, read: (String) -> Unit) {
+    private fun JsonReader.fields(count: IntRange, read: (String) -> Unit) {
         val seen = mutableSetOf<String>()
         beginObject()
         while (hasNext()) {
@@ -143,7 +157,7 @@ internal object LibraryBackup {
             read(name)
         }
         endObject()
-        require(seen.size == count)
+        require(seen.size in count)
     }
 
     private fun JsonReader.string(): String {

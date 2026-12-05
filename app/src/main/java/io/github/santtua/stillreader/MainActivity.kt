@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -43,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var searchPanel: PdfSearchPanel
     private lateinit var documentStatus: TextView
     private lateinit var pages: PdfPagesView
+    private lateinit var chapters: EpubReaderView
     private lateinit var navigation: LinearLayout
     private lateinit var zoomControls: LinearLayout
     private lateinit var panControls: LinearLayout
@@ -51,10 +53,16 @@ class MainActivity : Activity() {
     private lateinit var next: Button
     private lateinit var zoomOut: Button
     private lateinit var zoomIn: Button
+    private lateinit var fitWidth: Button
     private lateinit var saveCopy: Button
 
     private var source: PdfDocumentAccess? = null
     private var session: PdfRenderSession? = null
+    private var epub: EpubRenderSession? = null
+    private var format = DocumentFormat.PDF
+    private var contents: List<TocItem> = emptyList()
+    private var epubCover = -1
+    private var coverRequest = -1
     private var documentOpen: DocumentOpen? = null
     private val documentUri: Uri? get() = documentOpen?.uri
     private var draft: File? = null
@@ -132,8 +140,8 @@ class MainActivity : Activity() {
             outState.putBoolean("retainPdfGrant", request.retainGrant)
             outState.putBoolean("copyPdf", request.copy)
             request.replaceId?.let { outState.putLong("openingReplacement", it) }
-            val opened = pages.pageCount > 0
-            val position = if (opened) pages.position() else request.start
+            val opened = documentReady
+            val position = if (opened) readerPosition() else request.start
             if (position != null) {
                 outState.putInt("readingPage", position.page)
                 outState.putInt("readingAnchor", position.anchor)
@@ -168,7 +176,8 @@ class MainActivity : Activity() {
         pendingReplacement = replacement
         val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = PDF_MIME
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, DocumentFormat.MIME_TYPES)
             putExtra(Intent.EXTRA_LOCAL_ONLY, true)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
@@ -194,7 +203,7 @@ class MainActivity : Activity() {
     }
 
     private fun handleViewIntent(incoming: Intent) {
-        if (incoming.action == Intent.ACTION_VIEW && incoming.type == PDF_MIME) openFromIntent(incoming)
+        if (incoming.action == Intent.ACTION_VIEW && incoming.type in DocumentFormat.MIME_TYPES) openFromIntent(incoming)
     }
 
     private fun openFromIntent(incoming: Intent?, copy: Boolean = false, replacement: Long? = null) {
@@ -219,8 +228,7 @@ class MainActivity : Activity() {
         documentOpen = request
         val (uri, _, copy, replaceId) = request
         showReader()
-        pages.visibility = View.GONE
-        pages.showDocument(0)
+        hideDocument()
         documentStatus.visibility = View.VISIBLE
         documentStatus.setText(if (copy) R.string.copying_pdf else R.string.opening_pdf)
         library.find(uri) { known ->
@@ -248,6 +256,11 @@ class MainActivity : Activity() {
         known: Book?,
         result: PdfDocumentAccess.Result.Open
     ) {
+        format = result.format
+        if (result.format == DocumentFormat.EPUB) {
+            bindEpub(ticket, request, known, result)
+            return
+        }
         val (uri, retainGrant, copy, replaceId, start, startComfort) = request
         draft = result.draft
         val renderer = PdfRenderSession(
@@ -255,7 +268,8 @@ class MainActivity : Activity() {
             onOpened = { count ->
                 val imported = draft
                 draft = null
-                library.remember(uri, result.displayName, count, retainGrant, imported, replaceId, start, defaultComfort()) { saved ->
+                library.remember(uri, result.displayName, count, retainGrant, imported, replaceId, start,
+                    defaultComfort(), DocumentFormat.PDF) { saved ->
                     if (ticket != generation) return@remember
                     if (saved == null && (copy || replaceId != null)) {
                         notifyUser(R.string.error_keep_pdf)
@@ -272,7 +286,8 @@ class MainActivity : Activity() {
                     }
                     documentStatus.visibility = View.GONE
                     pages.visibility = View.VISIBLE
-                    pages.showDocument(count, (start ?: saved?.position ?: known?.position ?: ReadingPosition()).bounded(count))
+                    val previous = known?.takeIf { it.format == DocumentFormat.PDF }?.position
+                    pages.showDocument(count, (start ?: saved?.position ?: previous ?: ReadingPosition()).bounded(count))
                 }
             },
             onPage = { index, frame ->
@@ -300,11 +315,104 @@ class MainActivity : Activity() {
         renderer.open(result.descriptor)
     }
 
+    private fun bindEpub(
+        ticket: Int,
+        request: DocumentOpen,
+        known: Book?,
+        result: PdfDocumentAccess.Result.Open
+    ) {
+        val (uri, retainGrant, copy, replaceId, start, startComfort) = request
+        draft = result.draft
+        val renderer = EpubRenderSession(
+            this,
+            onOpened = { info ->
+                val imported = draft
+                draft = null
+                library.remember(uri, info.title ?: result.displayName, info.sectionCount, retainGrant, imported,
+                    replaceId, start, defaultComfort(), DocumentFormat.EPUB) { saved ->
+                    if (ticket != generation) return@remember
+                    if (saved == null && (copy || replaceId != null)) {
+                        notifyUser(R.string.error_keep_pdf)
+                    } else if (replaceId != null && saved?.id != replaceId) {
+                        notifyUser(R.string.book_already_in_library)
+                    }
+                    documentOpen = DocumentOpen(uri, replaceId = replaceId.takeIf { saved == null })
+                    book = saved
+                    savedPosition = saved?.position
+                    contents = info.toc
+                    epubCover = if (saved != null && !saved.hasCover) info.cover else -1
+                    useComfort(startComfort ?: saved?.comfort ?: known?.comfort ?: defaultComfort())
+                    if (saved != null && startComfort != null && startComfort != saved.comfort) {
+                        library.saveComfort(saved.id, comfort)
+                    }
+                    documentStatus.visibility = View.GONE
+                    chapters.visibility = View.VISIBLE
+                    val previous = known?.takeIf { it.format == DocumentFormat.EPUB }?.position
+                    chapters.showBook(info.sectionCount,
+                        (start ?: saved?.position ?: previous ?: ReadingPosition()).bounded(info.sectionCount, DocumentFormat.EPUB))
+                }
+            },
+            onSection = { index, section ->
+                chapters.onSection(index, section)
+                pumpEpub()
+            },
+            onImage = { entry, width, bitmap ->
+                if (entry == coverRequest) {
+                    coverRequest = -1
+                    val current = book
+                    if (bitmap != null && current != null) library.saveCover(current.id, bitmap)
+                } else {
+                    chapters.onImage(entry, width, bitmap)
+                }
+                pumpEpub()
+            },
+            onFailure = { message ->
+                if (!copy && (message == R.string.error_invalid_epub || message == R.string.error_epub_protected)) {
+                    known?.let { library.markMissing(it.id) }
+                }
+                showFailure(message)
+            }
+        )
+        epub = renderer
+        renderer.open(result.descriptor)
+    }
+
+    /** Sends the next EPUB request: the visible section first, then the cover, then visible images. */
+    private fun pumpEpub() {
+        val renderer = epub ?: return
+        if (renderer.busy || chapters.sectionCount == 0) return
+        chapters.pendingSection()?.let { index ->
+            if (renderer.section(index)) chapters.sectionRequested(index)
+            return
+        }
+        if (!chapters.sectionReady) return
+        if (epubCover >= 0) {
+            coverRequest = epubCover
+            epubCover = -1
+            if (!renderer.image(coverRequest, COVER_WIDTH)) coverRequest = -1
+            return
+        }
+        chapters.nextImage()?.let { renderer.image(it[0], it[1]) }
+    }
+
+    private val documentReady: Boolean get() = pages.pageCount > 0 || chapters.sectionCount > 0
+
+    private val readingEpub: Boolean get() = format == DocumentFormat.EPUB && chapters.sectionCount > 0
+
+    private fun readerPosition(): ReadingPosition = if (readingEpub) chapters.position() else pages.position()
+
+    private fun hideDocument() {
+        pages.visibility = View.GONE
+        pages.showDocument(0)
+        chapters.visibility = View.GONE
+        chapters.showBook(0, ReadingPosition())
+    }
+
     private fun flushPosition() {
         handler.removeCallbacks(save)
         val current = book ?: return
-        if (pages.pageCount == 0) return
-        val position = pages.position()
+        if (!documentReady) return
+        val position = readerPosition()
         if (position != savedPosition) {
             savedPosition = position
             library.savePosition(current.id, position)
@@ -318,6 +426,11 @@ class MainActivity : Activity() {
         source = null
         session?.close()
         session = null
+        epub?.close()
+        epub = null
+        contents = emptyList()
+        epubCover = -1
+        coverRequest = -1
         draft?.delete()
         draft = null
         book = null
@@ -343,8 +456,8 @@ class MainActivity : Activity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
-        pages.visibility = View.GONE
-        pages.showDocument(0)
+        hideDocument()
+        format = DocumentFormat.PDF
         reader.visibility = View.GONE
         shelf.visibility = View.VISIBLE
         val system = ReadingTheme.SYSTEM.resolve(resources.configuration)
@@ -370,15 +483,14 @@ class MainActivity : Activity() {
     private fun showFailure(message: Int) {
         closeDocument()
         showReader()
-        pages.visibility = View.GONE
-        pages.showDocument(0)
+        hideDocument()
         documentStatus.visibility = View.VISIBLE
         documentStatus.setText(message)
     }
 
     private fun saveCopy() {
         val request = documentOpen ?: return
-        openDocument(request.copy(copy = true, start = pages.position(), startComfort = comfort))
+        openDocument(request.copy(copy = true, start = readerPosition(), startComfort = comfort))
     }
 
     private fun notifyUser(message: Int) {
@@ -567,7 +679,8 @@ class MainActivity : Activity() {
         saveCopy = button(R.string.save_pdf_copy, ::saveCopy)
         searchButton = button(R.string.open_document_search, ::toggleSearch)
         settingsButton = button(R.string.reading_settings) {
-            showReadingSettings(this, comfort, ::changeComfort) { setFullscreen(true) }
+            showReadingSettings(this, comfort, ::changeComfort, onFullscreen = { setFullscreen(true) },
+                pageOptions = !readingEpub)
         }
         toolbar = row().apply {
             addButtons(this, button(R.string.library_title, ::showLibrary), searchButton, settingsButton, saveCopy)
@@ -577,17 +690,30 @@ class MainActivity : Activity() {
         fullscreenExit.visibility = View.GONE
         reader.addView(fullscreenExit)
         navigation = row()
-        previous = button(R.string.previous_page) { pages.jumpTo(pages.currentPage - 1) }
-        pageIndicator = button(R.string.jump_to_page, ::showPagePicker)
-        next = button(R.string.next_page) { pages.jumpTo(pages.currentPage + 1) }
+        previous = button(R.string.previous_page) {
+            if (readingEpub) chapters.openSection(chapters.currentSection - 1) else pages.jumpTo(pages.currentPage - 1)
+        }
+        pageIndicator = button(R.string.jump_to_page) { if (readingEpub) showContents() else showPagePicker() }
+        next = button(R.string.next_page) {
+            if (readingEpub) chapters.openSection(chapters.currentSection + 1) else pages.jumpTo(pages.currentPage + 1)
+        }
         addButtons(navigation, previous, pageIndicator, next)
         reader.addView(navigation)
         zoomControls = row()
-        zoomOut = button(R.string.zoom_out) { pages.changeZoom(pages.zoom / 1.25f) }
-        zoomIn = button(R.string.zoom_in) { pages.changeZoom(pages.zoom * 1.25f) }
-        addButtons(zoomControls, zoomOut, button(R.string.fit_width) {
-            if (comfort.fitPage) changeComfort(comfort.copy(fitPage = false)) else pages.changeZoom(1f)
-        }, zoomIn)
+        zoomOut = button(R.string.zoom_out) {
+            if (readingEpub) chapters.changeZoom(chapters.zoom / TEXT_STEP) else pages.changeZoom(pages.zoom / 1.25f)
+        }
+        zoomIn = button(R.string.zoom_in) {
+            if (readingEpub) chapters.changeZoom(chapters.zoom * TEXT_STEP) else pages.changeZoom(pages.zoom * 1.25f)
+        }
+        fitWidth = button(R.string.fit_width) {
+            when {
+                readingEpub -> chapters.changeZoom(1f)
+                comfort.fitPage -> changeComfort(comfort.copy(fitPage = false))
+                else -> pages.changeZoom(1f)
+            }
+        }
+        addButtons(zoomControls, zoomOut, fitWidth, zoomIn)
         reader.addView(zoomControls)
         panControls = row()
         addButtons(panControls, button(R.string.pan_left) { pages.shiftPan(-0.25f) },
@@ -603,6 +729,10 @@ class MainActivity : Activity() {
         reader.addView(searchPanel)
         pages = PdfPagesView(this, ::updateControls) { index, width -> session?.render(index, width) == true }
         pages.visibility = View.GONE
+        chapters = EpubReaderView(this, ::updateControls, ::pumpEpub) {
+            chapters.openSection(chapters.currentSection + 1)
+        }
+        chapters.visibility = View.GONE
         documentStatus = TextView(this).apply {
             textSize = 18f
             gravity = Gravity.CENTER
@@ -611,6 +741,7 @@ class MainActivity : Activity() {
         }
         val readingArea = FrameLayout(this).apply {
             addView(pages, FrameLayout.LayoutParams(-1, -1))
+            addView(chapters, FrameLayout.LayoutParams(-1, -1))
             addView(documentStatus, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
         }
         reader.addView(readingArea, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -621,17 +752,28 @@ class MainActivity : Activity() {
     }
 
     private fun updateControls() {
-        if (!::pages.isInitialized) return
-        val hasPages = pages.pageCount > 0
+        if (!::chapters.isInitialized) return
+        val epubOpen = readingEpub
+        val hasPages = pages.pageCount > 0 || epubOpen
         toolbar.visibility = if (fullscreen) View.GONE else View.VISIBLE
         fullscreenExit.visibility = if (fullscreen) View.VISIBLE else View.GONE
-        searchButton.isEnabled = hasPages
+        searchButton.visibility = if (epubOpen) View.GONE else View.VISIBLE
+        searchButton.isEnabled = pages.pageCount > 0
         settingsButton.isEnabled = hasPages
         navigation.visibility = if (hasPages && !fullscreen) View.VISIBLE else View.GONE
         zoomControls.visibility = navigation.visibility
-        panControls.visibility = if (hasPages && !fullscreen && pages.zoom > 1f) View.VISIBLE else View.GONE
+        panControls.visibility = if (pages.pageCount > 0 && !fullscreen && pages.zoom > 1f) View.VISIBLE else View.GONE
         saveCopy.visibility = if (hasPages && book?.copyName == null) View.VISIBLE else View.GONE
+        label(previous, if (epubOpen) R.string.previous_chapter else R.string.previous_page)
+        label(next, if (epubOpen) R.string.next_chapter else R.string.next_page)
+        label(zoomOut, if (epubOpen) R.string.smaller_text else R.string.zoom_out)
+        label(zoomIn, if (epubOpen) R.string.larger_text else R.string.zoom_in)
+        label(fitWidth, if (epubOpen) R.string.default_text_size else R.string.fit_width)
         if (!hasPages) return
+        if (epubOpen) {
+            updateChapterControls()
+            return
+        }
         val page = pages.currentPage
         val position = getString(R.string.page_position, page + 1, pages.pageCount)
         if (pageIndicator.text != position) {
@@ -643,6 +785,47 @@ class MainActivity : Activity() {
         zoomOut.isEnabled = pages.zoom > 1f
         zoomIn.isEnabled = pages.zoom < 4f
         if (book != null && !handler.hasCallbacks(save)) handler.postDelayed(save, 1000)
+    }
+
+    private fun updateChapterControls() {
+        val section = chapters.currentSection
+        val position = getString(R.string.chapter_position, section + 1, chapters.sectionCount)
+        if (pageIndicator.text != position) {
+            pageIndicator.text = position
+            pageIndicator.contentDescription = getString(R.string.contents_description, position)
+        }
+        previous.isEnabled = section > 0
+        next.isEnabled = section + 1 < chapters.sectionCount
+        zoomOut.isEnabled = chapters.zoom > 1f
+        zoomIn.isEnabled = chapters.zoom < EpubRenderProtocol.MAX_TEXT_ZOOM
+        if (chapters.sectionReady) {
+            documentStatus.visibility = View.GONE
+        } else {
+            documentStatus.setText(R.string.loading_chapter)
+            documentStatus.visibility = View.VISIBLE
+        }
+        if (book != null && !handler.hasCallbacks(save)) handler.postDelayed(save, 1000)
+    }
+
+    private fun label(button: Button, text: Int) {
+        val value = getString(text)
+        if (button.text != value) button.text = value
+    }
+
+    private fun showContents() {
+        val count = chapters.sectionCount
+        if (count == 0) return
+        val entries = contents.ifEmpty { List(count) { TocItem(getString(R.string.chapter_number, it + 1), it, 0) } }
+        val labels = entries.map { " ".repeat(it.depth) + it.title }.toTypedArray()
+        val current = entries.indexOfLast { it.section <= chapters.currentSection }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.table_of_contents)
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                dialog.dismiss()
+                chapters.openSection(entries[which].section)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun toggleSearch() {
@@ -657,7 +840,7 @@ class MainActivity : Activity() {
     private fun changeComfort(value: ReadingComfort) {
         val changedFit = value.fitPage != comfort.fitPage
         useComfort(value)
-        if (changedFit) pages.changeZoom(1f)
+        if (changedFit && !readingEpub) pages.changeZoom(1f)
         book?.let { library.saveComfort(it.id, comfort) }
     }
 
@@ -671,6 +854,7 @@ class MainActivity : Activity() {
         setSystemBarIcons(theme)
         pages.setReadingStyle(comfort.fitPage, comfort.crop,
             if (comfort.recolor) pageColorEffect(theme) else null)
+        chapters.setPalette(if (theme == ReadingTheme.LIGHT) Color.WHITE else palette.background, palette.text, palette.muted)
         if (comfort.keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -762,7 +946,8 @@ class MainActivity : Activity() {
         (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private companion object {
-        const val PDF_MIME = "application/pdf"
+        const val TEXT_STEP = 1.125f
+        const val COVER_WIDTH = 288
         const val PICK_PDF = 42
         const val PICK_COPY = 43
         const val LOCATE_PDF = 44

@@ -31,7 +31,8 @@ internal data class Book(
     val needsFile: Boolean,
     val hasCover: Boolean,
     val comfort: ReadingComfort = ReadingComfort(),
-    val backupKey: String
+    val backupKey: String,
+    val format: DocumentFormat = DocumentFormat.PDF
 )
 
 internal class BookLibrary private constructor(context: Context) {
@@ -39,7 +40,7 @@ internal class BookLibrary private constructor(context: Context) {
     private val resolver = app.contentResolver
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "book-library") }
     private val copies = File(app.noBackupFilesDir, "books")
-    private val database = object : SQLiteOpenHelper(app, "library.db", null, 3) {
+    private val database = object : SQLiteOpenHelper(app, "library.db", null, 4) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 """
@@ -62,7 +63,8 @@ internal class BookLibrary private constructor(context: Context) {
                     fit_page INTEGER NOT NULL DEFAULT 0,
                     awake INTEGER NOT NULL DEFAULT 0,
                     crop INTEGER NOT NULL DEFAULT 0,
-                    backup_key TEXT NOT NULL
+                    backup_key TEXT NOT NULL,
+                    format TEXT NOT NULL DEFAULT 'PDF'
                 )
                 """.trimIndent()
             )
@@ -70,7 +72,7 @@ internal class BookLibrary private constructor(context: Context) {
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            if (oldVersion !in 1..2 || newVersion != 3) throw SQLiteException("Unsupported library database version.")
+            if (oldVersion !in 1..3 || newVersion != 4) throw SQLiteException("Unsupported library database version.")
             if (oldVersion == 1) {
                 db.execSQL("ALTER TABLE books ADD COLUMN theme TEXT NOT NULL DEFAULT 'SYSTEM'")
                 db.execSQL("ALTER TABLE books ADD COLUMN recolor INTEGER NOT NULL DEFAULT 0")
@@ -78,9 +80,12 @@ internal class BookLibrary private constructor(context: Context) {
                 db.execSQL("ALTER TABLE books ADD COLUMN awake INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE books ADD COLUMN crop INTEGER NOT NULL DEFAULT 0")
             }
-            db.execSQL("ALTER TABLE books ADD COLUMN backup_key TEXT NOT NULL DEFAULT ''")
-            db.execSQL("UPDATE books SET backup_key = lower(hex(randomblob(16)))")
-            createBackupKeyIndex(db)
+            if (oldVersion <= 2) {
+                db.execSQL("ALTER TABLE books ADD COLUMN backup_key TEXT NOT NULL DEFAULT ''")
+                db.execSQL("UPDATE books SET backup_key = lower(hex(randomblob(16)))")
+                createBackupKeyIndex(db)
+            }
+            db.execSQL("ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'PDF'")
         }
 
         private fun createBackupKeyIndex(db: SQLiteDatabase) {
@@ -124,8 +129,9 @@ internal class BookLibrary private constructor(context: Context) {
         replaceId: Long?,
         start: ReadingPosition?,
         defaults: ReadingComfort,
+        format: DocumentFormat,
         callback: (Book?) -> Unit
-    ) = submit(null, { register(uri, displayName, pageCount, retainGrant, draft, replaceId, start, defaults) }, callback)
+    ) = submit(null, { register(uri, displayName, pageCount, retainGrant, draft, replaceId, start, defaults, format) }, callback)
 
     private fun register(
         uri: Uri,
@@ -135,7 +141,8 @@ internal class BookLibrary private constructor(context: Context) {
         draft: File?,
         replaceId: Long?,
         start: ReadingPosition?,
-        defaults: ReadingComfort
+        defaults: ReadingComfort,
+        format: DocumentFormat
     ): Book? {
         var installedCopy: File? = null
         var acquiredGrant = false
@@ -146,7 +153,7 @@ internal class BookLibrary private constructor(context: Context) {
             val old = match ?: replaceId?.let { find("_id", it.toString()) }
             val keptCopy = old?.copyName?.takeIf { replaceId == null && old.uri == uri }
             if (draft != null) {
-                val destination = File(copies, "${UUID.randomUUID()}.pdf")
+                val destination = File(copies, "${UUID.randomUUID()}.${format.extension}")
                 if (!draft.renameTo(destination)) return null
                 installedCopy = destination
             }
@@ -166,17 +173,22 @@ internal class BookLibrary private constructor(context: Context) {
             }
             if (copyName == null && !hadGrant && !acquiredGrant) return null
 
-            val title = displayName ?: old?.title ?: app.getString(R.string.untitled_pdf)
+            val title = displayName ?: old?.title ?: app.getString(
+                if (format == DocumentFormat.EPUB) R.string.untitled_epub else R.string.untitled_pdf
+            )
+            // Positions from a different format describe different units, so they are not reused.
+            val previous = old?.position?.takeIf { old.format == format }
             val values = positionValues(
-                (start ?: old?.position ?: ReadingPosition()).bounded(pageCount)
+                (start ?: previous ?: ReadingPosition()).bounded(pageCount, format)
             ).apply {
                 put("uri", uri.toString())
                 put("title", title)
                 put("copy_name", copyName)
                 put("page_count", pageCount)
+                put("format", format.name)
                 put("last_opened", System.currentTimeMillis())
                 put("needs_file", 0)
-                if (replaceId != null || old?.pageCount != pageCount) putNull("cover")
+                if (replaceId != null || old?.pageCount != pageCount || old?.format != format) putNull("cover")
             }
             val db = database.writableDatabase
             val id = if (old == null) {
@@ -222,7 +234,7 @@ internal class BookLibrary private constructor(context: Context) {
         if (find("uri", destination.toString()) != null) return@submit null
         query(limit = (LibraryBackup.MAX_BOOKS + 1).toString())
             .takeIf { it.size <= LibraryBackup.MAX_BOOKS }
-            ?.map { BackupBook(it.backupKey, it.title, it.pageCount, it.lastOpened, it.position, it.comfort) }
+            ?.map { BackupBook(it.backupKey, it.title, it.pageCount, it.lastOpened, it.position, it.comfort, it.format) }
     }, callback)
 
     fun restore(books: List<BackupBook>, callback: (Boolean) -> Unit) = submit(false, {
@@ -232,7 +244,9 @@ internal class BookLibrary private constructor(context: Context) {
             for (book in books) {
                 val existing = find("backup_key", book.key)
                 val count = existing?.pageCount ?: book.pageCount
-                val values = positionValues(book.position.bounded(count)).apply {
+                val format = existing?.format ?: book.format
+                val values = ContentValues().apply {
+                    if (format == book.format) putAll(positionValues(book.position.bounded(count, format)))
                     putAll(comfortValues(book.comfort))
                     put("last_opened", book.lastOpened)
                 }
@@ -241,6 +255,7 @@ internal class BookLibrary private constructor(context: Context) {
                     values.put("backup_key", book.key)
                     values.put("title", book.title)
                     values.put("page_count", count)
+                    values.put("format", format.name)
                     values.put("needs_file", 1)
                     db.insertOrThrow("books", null, values)
                 } else {
@@ -332,13 +347,14 @@ internal class BookLibrary private constructor(context: Context) {
 
     private fun Cursor.book(): Book {
         val count = getInt(4)
+        val format = DocumentFormat.stored(getString(19))
         return Book(
             getLong(0), Uri.parse(getString(1)), getString(2), getString(3), count,
-            ReadingPosition(getInt(5), getInt(6), getFloat(7), getFloat(8), getFloat(9)).bounded(count),
+            ReadingPosition(getInt(5), getInt(6), getFloat(7), getFloat(8), getFloat(9)).bounded(count, format),
             getLong(10), getInt(11) != 0, getInt(12) != 0,
             ReadingComfort(ReadingTheme.stored(getString(13)), getInt(14) != 0, getInt(15) != 0,
                 getInt(16) != 0, getInt(17)).bounded(),
-            getString(18)
+            getString(18), format
         )
     }
 
@@ -374,8 +390,8 @@ internal class BookLibrary private constructor(context: Context) {
     companion object {
         private val COLUMNS = arrayOf("_id", "uri", "title", "copy_name", "page_count", "page", "anchor",
             "scroll_offset", "zoom", "pan", "last_opened", "needs_file", "cover IS NOT NULL",
-            "theme", "recolor", "fit_page", "awake", "crop", "backup_key")
-        private val COPY_NAME = Regex("[a-f0-9-]{36}\\.pdf")
+            "theme", "recolor", "fit_page", "awake", "crop", "backup_key", "format")
+        private val COPY_NAME = Regex("[a-f0-9-]{36}\\.(pdf|epub)")
 
         // The singleton holds the application context, including when created by an Activity.
         @SuppressLint("StaticFieldLeak")

@@ -190,8 +190,11 @@ internal class LibraryView(
         fun bind(book: Book) {
             current = book
             title.text = book.title
-            details.text = if (book.needsFile) context.getString(R.string.book_needs_file) else {
-                context.getString(R.string.book_progress, book.position.page + 1, book.pageCount)
+            details.text = when {
+                book.needsFile -> context.getString(R.string.book_needs_file)
+                book.format == DocumentFormat.EPUB ->
+                    context.getString(R.string.book_chapter_progress, book.position.page + 1, book.pageCount)
+                else -> context.getString(R.string.book_progress, book.position.page + 1, book.pageCount)
             }
             date.text = context.getString(R.string.book_last_opened, dateFormat.format(Date(book.lastOpened)))
             menu.contentDescription = context.getString(R.string.book_options_for, book.title)
